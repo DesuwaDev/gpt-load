@@ -14,7 +14,7 @@ COPY web ./web
 RUN pnpm --dir web run build
 
 
-FROM --platform=$BUILDPLATFORM golang:1.27.3-alpine3.24@sha256:f2c872bcee949b7be9c490efd02b48a8a2fbf947cdf533f1c58525ec9d8170fd AS go-builder
+FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS go-builder
 
 ARG VERSION=2.0.0-dev
 ARG TARGETOS
@@ -46,7 +46,7 @@ RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS runtime
 
 WORKDIR /app
-RUN apk add --no-cache libcrypto3=3.5.9-r0 libssl3=3.5.9-r0 zlib=1.4-r0 \
+RUN apk add --no-cache busybox=1.37.0-r32 libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 zlib=1.4-r0 \
     && apk add --no-cache ca-certificates tzdata \
     && update-ca-certificates \
     && addgroup -S -g 10001 gpt-load \

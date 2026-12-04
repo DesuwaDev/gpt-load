@@ -303,6 +303,22 @@ func TestAdapterReturnsStableProxyPreparationEvidence(t *testing.T) {
 	}
 }
 
+func TestAdapterRedactsHTTPSProxyFailureBeforeTruncation(t *testing.T) {
+	adapter, _, _, keyService, row := newAdapterFixture(t, credentialJSON("access", "refresh", time.Now().Add(time.Hour)))
+	const proxySecret = "proxy-secret-fixture"
+	message := strings.Repeat("x", execution.MaxErrorSummaryLength-8) + " " + proxySecret
+	setCodexExecutor(t, adapter, &fakeExecutor{err: errors.New(message)})
+	spec := validSpec(t, row, keyService)
+	spec.Proxy = outboundproxy.Effective{
+		Config: outboundproxy.Config{Mode: outboundproxy.ModeCustom, URL: "https://proxy-user:" + proxySecret + "@proxy.example"},
+		Source: outboundproxy.SourceGroup,
+	}
+	result := adapter.Execute(t.Context(), spec)
+	if result.Error == nil || strings.Contains(result.Error.Summary, "proxy-s") {
+		t.Fatalf("proxy error was lost or exposed part of a password: %+v", result.Error)
+	}
+}
+
 func TestAdapterMapsAnySubscription401ToSafeRefresh(t *testing.T) {
 	adapter, _, _, keyService, row := newAdapterFixture(t, credentialJSON("access-secret", "refresh-secret", time.Now().Add(time.Hour)))
 	setCodexExecutor(t, adapter, &fakeExecutor{err: statusError{status: http.StatusUnauthorized, message: `{"error":{"type":"authentication_error","code":"auth_unavailable","message":"access-secret expired for a@example.com (account-1)"}}`}})
@@ -604,8 +620,8 @@ func TestAdapterExecutesCodexImagesMultipartAndStream(t *testing.T) {
 	t.Run("stream generation", func(t *testing.T) {
 		adapter, _, _, keyService, row := newAdapterFixture(t, credentialJSON("access", "refresh", time.Now().Add(time.Hour)))
 		chunks := make(chan codex.ExecuteStreamChunk, 2)
-		chunks <- codex.ExecuteStreamChunk{Payload: []byte("event: image_generation.partial_image\ndata: {\"type\":\"image_generation.partial_image\",\"b64_json\":\"AA==\"}\n")}
-		chunks <- codex.ExecuteStreamChunk{Payload: []byte("event: image_generation.completed\ndata: {\"type\":\"image_generation.completed\",\"b64_json\":\"BB==\"}\n")}
+		chunks <- codex.ExecuteStreamChunk{Payload: []byte("event: image_generation.partial_image\ndata: {\"type\":\"image_generation.partial_image\",\"b64_json\":\"AA==\"}\n\n")}
+		chunks <- codex.ExecuteStreamChunk{Payload: []byte("event: image_generation.completed\ndata: {\"type\":\"image_generation.completed\",\"b64_json\":\"BB==\"}\n\n")}
 		close(chunks)
 		fake := &fakeExecutor{stream: &codex.ExecuteStreamResponse{
 			Chunks:              chunks,

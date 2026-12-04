@@ -18,6 +18,7 @@ import (
 	"gpt-load/internal/execution/geminiembedding"
 	"gpt-load/internal/execution/geminiimage"
 	"gpt-load/internal/execution/responsemodel"
+	"gpt-load/internal/platform/contentcoding"
 	"gpt-load/internal/platform/httpheader"
 	"gpt-load/internal/protocol"
 )
@@ -57,14 +58,14 @@ func nativeMessageProvider(providerKind channel.ProviderKind, spec execution.Att
 	return "", false
 }
 
-func sanitizeNativeChatBody(body []byte, upstreamModel string, stream ...bool) ([]byte, error) {
-	object, err := decodeNativeJSONObject(body)
+func sanitizeNativeChatBody(spec execution.AttemptSpec, stream ...bool) ([]byte, error) {
+	object, err := decodeNativeJSONObject(spec.Body)
 	if err != nil {
 		return nil, err
 	}
-	changed := stripNativeControlFields(object)
-	if !jsonStringEquals(object["model"], upstreamModel) {
-		if err := forceJSONModel(object, upstreamModel); err != nil {
+	changed := stripNativeControlFields(object, spec.ChannelID == string(channel.OpenRouter))
+	if !jsonStringEquals(object["model"], spec.UpstreamModel) {
+		if err := forceJSONModel(object, spec.UpstreamModel); err != nil {
 			return nil, err
 		}
 		changed = true
@@ -77,7 +78,7 @@ func sanitizeNativeChatBody(body []byte, upstreamModel string, stream ...bool) (
 		}
 	}
 	if !changed {
-		return append([]byte(nil), body...), nil
+		return append([]byte(nil), spec.Body...), nil
 	}
 	return encodeNativeJSONObject(object)
 }
@@ -88,7 +89,7 @@ func sanitizeNativeRequestBody(spec execution.AttemptSpec, stream bool) ([]byte,
 		return nil, nil
 	case (spec.ClientProtocol == protocol.OpenAICompletions || spec.ClientProtocol == protocol.Anthropic) &&
 		spec.Operation == execution.OperationChatCompletion:
-		body, err := sanitizeNativeChatBody(spec.Body, spec.UpstreamModel, stream)
+		body, err := sanitizeNativeChatBody(spec, stream)
 		if err != nil {
 			return nil, err
 		}
@@ -100,7 +101,7 @@ func sanitizeNativeRequestBody(spec execution.AttemptSpec, stream bool) ([]byte,
 		}
 		return sanitizeUpstreamChatHistory(spec, body)
 	case spec.ClientProtocol == protocol.Anthropic && spec.Operation == execution.OperationCountTokens:
-		body, err := sanitizeNativeChatBody(spec.Body, spec.UpstreamModel)
+		body, err := sanitizeNativeChatBody(spec)
 		if err != nil {
 			return nil, err
 		}
@@ -112,7 +113,7 @@ func sanitizeNativeRequestBody(spec execution.AttemptSpec, stream bool) ([]byte,
 			// validate, while valid JSON is scrubbed below.
 			return append([]byte(nil), spec.Body...), nil
 		}
-		changed := stripNativeControlFields(object)
+		changed := stripNativeControlFields(object, false)
 		if !changed {
 			return append([]byte(nil), spec.Body...), nil
 		}
@@ -122,7 +123,7 @@ func sanitizeNativeRequestBody(spec execution.AttemptSpec, stream bool) ([]byte,
 		if err != nil {
 			return append([]byte(nil), spec.Body...), nil
 		}
-		if !stripNativeControlFields(object) {
+		if !stripNativeControlFields(object, false) {
 			return append([]byte(nil), spec.Body...), nil
 		}
 		return encodeNativeJSONObject(object)
@@ -132,7 +133,7 @@ func sanitizeNativeRequestBody(spec execution.AttemptSpec, stream bool) ([]byte,
 		if err != nil {
 			return nil, err
 		}
-		changed := stripNativeControlFields(object)
+		changed := stripNativeControlFields(object, spec.ChannelID == string(channel.OpenRouter))
 		if !jsonStringEquals(object["model"], spec.UpstreamModel) {
 			if err := forceJSONModel(object, spec.UpstreamModel); err != nil {
 				return nil, err
@@ -158,7 +159,7 @@ func sanitizeNativeRequestBody(spec execution.AttemptSpec, stream bool) ([]byte,
 		if err != nil {
 			return nil, err
 		}
-		changed := stripNativeControlFields(object)
+		changed := stripNativeControlFields(object, false)
 		if !jsonStringEquals(object["model"], spec.UpstreamModel) {
 			if err := forceJSONModel(object, spec.UpstreamModel); err != nil {
 				return nil, err
@@ -185,7 +186,7 @@ func sanitizeNativeRequestBody(spec execution.AttemptSpec, stream bool) ([]byte,
 		if err != nil {
 			return nil, err
 		}
-		changed := stripNativeControlFields(object)
+		changed := stripNativeControlFields(object, false)
 		if _, hasModel := object["model"]; hasModel && strings.TrimSpace(spec.UpstreamModel) != "" {
 			if !jsonStringEquals(object["model"], spec.UpstreamModel) {
 				if err := forceJSONModel(object, spec.UpstreamModel); err != nil {
@@ -206,7 +207,7 @@ func sanitizeNativeRequestBody(spec execution.AttemptSpec, stream bool) ([]byte,
 		if err != nil {
 			return nil, err
 		}
-		stripNativeControlFields(object)
+		stripNativeControlFields(object, false)
 		return encodeNativeJSONObject(object)
 	}
 }
@@ -291,9 +292,14 @@ func decodeNativeJSONObject(body []byte) (map[string]json.RawMessage, error) {
 	return object, nil
 }
 
-func stripNativeControlFields(object map[string]json.RawMessage) bool {
+func stripNativeControlFields(object map[string]json.RawMessage, allowProviderPreferences bool) bool {
 	changed := false
-	for key := range object {
+	for key, value := range object {
+		// OpenRouter's native provider object selects its upstream providers.
+		// Scalar gateway controls and case variants remain filtered.
+		if allowProviderPreferences && key == "provider" && bytes.HasPrefix(bytes.TrimSpace(value), []byte("{")) {
+			continue
+		}
 		normalized := strings.ReplaceAll(strings.ToLower(key), "-", "_")
 		switch normalized {
 		case "provider", "fallback", "fallbacks", "authorization", "proxy_authorization",
@@ -459,9 +465,16 @@ complete:
 	if spec.ClientProtocol != protocol.OpenAIImages {
 		bodyBytes = bytes.Clone(bodyBytes)
 	}
-	if headers.Get("Content-Encoding") == "" && looksLikeEncodedResponse(bodyBytes) &&
-		(!audioSpeechAudio(spec, headers) || encodedAudio(bodyBytes, r.unaryResponseBodyLimit(spec))) {
-		return startedUnaryFailure(status, headers, execution.ErrorKindInternal, "encoded upstream response cannot be safely forwarded")
+	restoredEncoding := contentcoding.Identity
+	if encoding, encoded := sniffContentCoding(bodyBytes); encoded && headers.Get("Content-Encoding") == "" &&
+		(!audioSpeechAudio(spec, headers) || encodedAudio(encoding, bodyBytes, r.unaryResponseBodyLimit(spec))) {
+		if prepared.mode != channel.RouteNative {
+			return startedUnaryFailure(status, headers, execution.ErrorKindInternal, "encoded upstream response cannot be safely forwarded")
+		}
+		// 上游忽略 Accept-Encoding: identity 时，SDK 透传会丢掉 Content-Encoding 但保留压缩正文；
+		// 补回标记，由网关在体积上限内解码后照常脱敏、改写模型并补提用量。
+		headers.Set("Content-Encoding", string(encoding))
+		restoredEncoding = encoding
 	}
 	model := openAIResponseModel(bodyBytes, spec.UpstreamModel)
 	if responsemodel.IsConversation(spec.ClientProtocol, spec.Operation) {
@@ -518,7 +531,14 @@ complete:
 			Usage:             usageEvidence,
 		}
 	}
-	evidence := passthroughHTTPError(status, headers, bodyBytes, prepared.secrets)
+	evidenceBody := bodyBytes
+	if restoredEncoding != contentcoding.Identity {
+		// 错误码决定是否重试与套用分组错误规则，需从解压后的正文读取。
+		if plain, err := contentcoding.DecodeLimited(restoredEncoding, bodyBytes, maxStreamErrorEvidenceBytes); err == nil {
+			evidenceBody = plain
+		}
+	}
+	evidence := passthroughHTTPError(status, headers, evidenceBody, prepared.secrets)
 	return execution.AttemptResult{
 		DispatchState:     execution.DispatchMaybeSent,
 		ResponseStarted:   true,
@@ -588,9 +608,15 @@ func (r *Runtime) executeNativeHead(
 	}
 }
 
-func looksLikeEncodedResponse(body []byte) bool {
-	return len(body) >= 2 && body[0] == 0x1f && body[1] == 0x8b ||
-		len(body) >= 4 && body[0] == 0x28 && body[1] == 0xb5 && body[2] == 0x2f && body[3] == 0xfd
+// sniffContentCoding 按魔数识别正文是否为 gzip 或 zstd 压缩数据。
+func sniffContentCoding(body []byte) (contentcoding.Encoding, bool) {
+	switch {
+	case len(body) >= 2 && body[0] == 0x1f && body[1] == 0x8b:
+		return contentcoding.Gzip, true
+	case len(body) >= 4 && body[0] == 0x28 && body[1] == 0xb5 && body[2] == 0x2f && body[3] == 0xfd:
+		return contentcoding.Zstd, true
+	}
+	return contentcoding.Identity, false
 }
 
 func (r *Runtime) executeNativeStream(
@@ -807,7 +833,8 @@ func usageEvidenceFromPassthroughForSpec(
 ) (*execution.UsageEvidence, error) {
 	// 搜索不计模型用量；转换路由由转换器提供证据，原生 OpenAI Embeddings 不经过透传。
 	if spec.Operation == execution.OperationWebSearch || spec.ClientProtocol == protocol.OpenAIImages || spec.ClientProtocol == protocol.OpenAIEmbeddings ||
-		spec.ClientProtocol == protocol.Rerank || spec.ClientProtocol == protocol.Decisions {
+		spec.ClientProtocol == protocol.Rerank || spec.ClientProtocol == protocol.Decisions ||
+		spec.ClientProtocol == protocol.GeminiDecisions {
 		return nil, nil
 	}
 	return usageEvidenceFromPassthrough(source)

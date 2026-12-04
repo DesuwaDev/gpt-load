@@ -72,7 +72,7 @@ type streamSDKResult struct {
 
 // Execute executes one non-streaming attempt.
 func (r *Runtime) Execute(parent context.Context, spec execution.AttemptSpec) (result execution.AttemptResult) {
-	spec = withUserAgent(spec, r.userAgentFallback)
+	spec = withUserAgent(spec)
 	defer func() {
 		normalizeImagesAttemptResult(spec, &result)
 		normalizeEmbeddingsAttemptResult(spec, &result)
@@ -201,7 +201,7 @@ func (r *Runtime) ExecuteStream(
 	spec execution.AttemptSpec,
 	sink execution.StreamSink,
 ) (result execution.StreamResult) {
-	spec = withUserAgent(spec, r.userAgentFallback)
+	spec = withUserAgent(spec)
 	defer func() {
 		normalizeImagesStreamResult(spec, &result)
 	}()
@@ -547,11 +547,11 @@ func (r *Runtime) prepare(spec execution.AttemptSpec, stream bool) (preparedAtte
 	if spec.ClientProtocol == protocol.Rerank {
 		return prepareRerank(spec, resolved, provider, directKey, secrets)
 	}
-	if spec.ClientProtocol == protocol.Decisions {
+	if spec.ClientProtocol == protocol.Decisions || spec.ClientProtocol == protocol.GeminiDecisions {
 		return prepareDecisions(spec, resolved, provider, directKey, secrets)
 	}
 	if spec.ClientProtocol == protocol.AudioSpeech {
-		return prepareAudioSpeech(spec, resolved, provider, directKey, secrets)
+		return prepareAudioSpeech(spec, resolved, provider, directKey, secrets, stream)
 	}
 	if spec.ClientProtocol == protocol.Mistral {
 		return prepareMistral(spec, resolved, provider, directKey, secrets)
@@ -1080,7 +1080,7 @@ func supportedRequestShape(spec execution.AttemptSpec, stream bool) bool {
 		}
 		switch spec.ClientProtocol {
 		case protocol.OpenAICompletions, protocol.OpenAIResponses, protocol.OpenAIEmbeddings, protocol.Rerank, protocol.Decisions,
-			protocol.Anthropic, protocol.Gemini, protocol.GeminiEmbeddings:
+			protocol.Anthropic, protocol.Gemini, protocol.GeminiEmbeddings, protocol.GeminiDecisions:
 			return true
 		default:
 			return false
@@ -1128,8 +1128,10 @@ func supportedRequestShape(spec execution.AttemptSpec, stream bool) bool {
 		return !stream && spec.RouteMode == execution.RouteNative && spec.Operation == execution.OperationRerank && spec.Method == http.MethodPost && spec.Path == "/v1/rerank"
 	case protocol.Decisions:
 		return !stream && spec.RouteMode == execution.RouteNative && spec.Operation == execution.OperationDecisionsCreate && spec.Method == http.MethodPost && spec.Path == "/v1/systemone"
+	case protocol.GeminiDecisions:
+		return !stream && spec.RouteMode == execution.RouteNative && spec.Operation == execution.OperationDecisionsCreate && spec.Method == http.MethodPost && spec.Path == "/v1beta/decisions"
 	case protocol.AudioSpeech:
-		return audioSpeechRequestShape(spec, stream)
+		return audioSpeechRequestShape(spec)
 	case protocol.Mistral:
 		return mistralRequestShape(spec, stream)
 	case protocol.OpenAIEmbeddings:
@@ -1182,7 +1184,7 @@ func normalizeImagesAttemptResult(spec execution.AttemptSpec, result *execution.
 		result.Model = ""
 	}
 	if result.Error != nil && result.Error.ReplaySafety == "" {
-		result.Error.ReplaySafety = execution.ReplaySafetyUnknown
+		markImagesReplaySafety(result.ResponseStarted, result.StatusCode, result.Error)
 	}
 }
 
@@ -1193,8 +1195,27 @@ func normalizeImagesStreamResult(spec execution.AttemptSpec, result *execution.S
 	result.Usage = nil
 	result.Model = ""
 	if result.Error != nil && result.Error.ReplaySafety == "" {
-		result.Error.ReplaySafety = execution.ReplaySafetyUnknown
+		markImagesReplaySafety(result.ResponseStarted, result.StatusCode, result.Error)
 	}
+}
+
+// markImagesReplaySafety 只把上游响应本身的 429/503 视为处理前拒绝。生图耗时长，
+// 其余失败可能发生在生成途中或前置代理超时之后，无法确认上游是否已经生成并计费。
+// 流建立后的错误保留外层 2xx 状态，不会被当成处理前拒绝。
+// 拒绝由 HTTP 状态证明，判定照常冷却或跳组，不按首个流事件的临时容量处理。
+func markImagesReplaySafety(
+	responseStarted bool,
+	statusCode int,
+	evidence *execution.ErrorEvidence,
+) {
+	if responseStarted && evidence.Kind == execution.ErrorKindHTTP &&
+		(evidence.OriginHint == "" || evidence.OriginHint == execution.ErrorOriginUpstream) &&
+		(statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable) {
+		evidence.ReplaySafety = execution.ReplaySafetyRejectedBeforeProcessing
+		evidence.StatusRejection = true
+		return
+	}
+	evidence.ReplaySafety = execution.ReplaySafetyUnknown
 }
 
 func validResponsesPassthroughShape(spec execution.AttemptSpec, stream bool) bool {
@@ -1227,19 +1248,21 @@ func nativePassthroughPath(spec execution.AttemptSpec, providerKind channel.Prov
 	case channel.ProviderOpenAI, channel.ProviderOpenAICompatible, channel.ProviderAlibaba:
 		return spec.Path, nil
 	case channel.ProviderMultiProtocolGateway:
-		if spec.ClientProtocol != protocol.Gemini && spec.ClientProtocol != protocol.GeminiEmbeddings {
-			return spec.Path, nil
+		path := spec.Path
+		if (spec.ClientProtocol == protocol.Gemini || spec.ClientProtocol == protocol.GeminiEmbeddings) &&
+			spec.Operation != execution.OperationListModels {
+			marker := "/models/"
+			modelStart := strings.Index(path, marker)
+			colon := strings.LastIndex(path, ":")
+			if modelStart < 0 || colon <= modelStart+len(marker) {
+				return "", fmt.Errorf("invalid multi-protocol gateway Gemini model path")
+			}
+			path = path[:modelStart+len(marker)] + url.PathEscape(spec.UpstreamModel) + path[colon:]
 		}
-		if spec.Operation == execution.OperationListModels {
-			return spec.Path, nil
+		if spec.ChannelID == string(channel.Modelink) {
+			path = modelinkNativePath(spec.ClientProtocol, path)
 		}
-		marker := "/models/"
-		modelStart := strings.Index(spec.Path, marker)
-		colon := strings.LastIndex(spec.Path, ":")
-		if modelStart < 0 || colon <= modelStart+len(marker) {
-			return "", fmt.Errorf("invalid multi-protocol gateway Gemini model path")
-		}
-		return spec.Path[:modelStart+len(marker)] + url.PathEscape(spec.UpstreamModel) + spec.Path[colon:], nil
+		return path, nil
 	case channel.ProviderAnthropic:
 		return spec.Path, nil
 	case channel.ProviderDeepSeek:
@@ -1273,6 +1296,20 @@ func nativePassthroughPath(spec execution.AttemptSpec, providerKind channel.Prov
 		return vertexNativeGeminiPath(spec.UpstreamModel, spec.Path[colon+1:])
 	default:
 		return "", fmt.Errorf("unsupported native channel")
+	}
+}
+
+// modelinkNativePath maps standard client paths to Modelink's native endpoints.
+func modelinkNativePath(clientProtocol protocol.Protocol, path string) string {
+	switch clientProtocol {
+	case protocol.OpenAIResponses, protocol.OpenAIImages:
+		return "/bypass/openai" + path
+	case protocol.Anthropic:
+		return "/bypass/anthropic" + path
+	case protocol.Gemini:
+		return "/bypass/vertex/v1" + strings.TrimPrefix(path, "/v1beta")
+	default:
+		return path
 	}
 }
 
@@ -1516,8 +1553,11 @@ func credentialSecrets(credential channel.Credential) []string {
 	return result
 }
 
+type proxyErrorPolicyKey struct{}
+
 func (r *Runtime) newSDKContext(parent context.Context, spec execution.AttemptSpec, directKey schemas.Key) *schemas.BifrostContext {
 	bifrostContext := schemas.NewBifrostContext(parent, schemas.NoDeadline)
+	bifrostContext.SetValue(proxyErrorPolicyKey{}, spec.Proxy)
 	bifrostContext.SetValue(schemas.BifrostContextKeyRequestID, spec.RequestID)
 	bifrostContext.SetValue(schemas.BifrostContextKeyDirectKey, directKey)
 	bifrostContext.SetValue(
@@ -1527,6 +1567,9 @@ func (r *Runtime) newSDKContext(parent context.Context, spec execution.AttemptSp
 	if spec.Operation == execution.OperationChatCompletion &&
 		r.providerKind(spec) == channel.ProviderDeepSeek &&
 		spec.ClientProtocol == protocol.Anthropic {
+		bifrostContext.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+	}
+	if spec.RouteMode == execution.RouteConverted && spec.ChannelID == string(channel.OpenRouter) {
 		bifrostContext.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
 	}
 	if spec.Operation == execution.OperationProbe &&

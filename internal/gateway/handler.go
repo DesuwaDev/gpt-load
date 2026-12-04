@@ -692,10 +692,16 @@ func (handler *Handler) Handle(ginContext *gin.Context) {
 	recorder.setStream(metadata.Stream)
 	var boundAuto *automodel.Selection
 	autoQuery := scheduler.Query{}
-	if metadata.PreviousResponseID != "" {
-		binding, found := handler.responseBindings.Lookup(accessKey.ID, metadata.PreviousResponseID)
+	responseOwnershipID := metadata.PreviousResponseID
+	responseOwnershipMissing := reasonResponseBindingNotFound
+	if metadata.ResponseResourceID != "" {
+		responseOwnershipID = metadata.ResponseResourceID
+		responseOwnershipMissing = reasonResponseResourceNotFound
+	}
+	if responseOwnershipID != "" {
+		binding, found := handler.responseBindings.Lookup(accessKey.ID, responseOwnershipID)
 		if !found {
-			handler.completeReason(ginContext, recorder, reasonResponseBindingNotFound)
+			handler.completeReason(ginContext, recorder, responseOwnershipMissing)
 			return
 		}
 		boundAuto = binding.AutoSelection
@@ -748,10 +754,10 @@ func (handler *Handler) Handle(ginContext *gin.Context) {
 	query.AllowedCredentialRefs = allowedCredentialRefs
 	query.Limiter = handler.credentialLimiter
 	var requestAffinity requestAffinity
-	if metadata.PreviousResponseID != "" {
-		binding, found := handler.responseBindings.Lookup(accessKey.ID, metadata.PreviousResponseID)
+	if responseOwnershipID != "" {
+		binding, found := handler.responseBindings.Lookup(accessKey.ID, responseOwnershipID)
 		if !found {
-			handler.completeReason(ginContext, recorder, reasonResponseBindingNotFound)
+			handler.completeReason(ginContext, recorder, responseOwnershipMissing)
 			return
 		}
 		query.AllowedCredentialIDs = map[uint]struct{}{binding.CredentialID: {}}

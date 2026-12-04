@@ -218,6 +218,7 @@ const states = computed(() =>
 const schemes = computed(() => [
   { value: '', label: t('proxies.protocol') },
   { value: 'http', label: 'HTTP' },
+  { value: 'https', label: 'HTTPS' },
   { value: 'socks5', label: 'SOCKS5' },
 ])
 const usages = computed(() =>
@@ -692,8 +693,7 @@ onScopeDispose(() => {
             <div class="modern-proxy-mobile-state">
               <AppBadge :tone="row.enabled ? 'success' : 'neutral'" variant="plain" size="xs" dot>{{
                 t(row.enabled ? 'proxies.enabled' : 'proxies.disabled')
-              }}</AppBadge
-              ><span>{{ row.scheme.toUpperCase() }}</span
+              }}</AppBadge><span>{{ row.scheme.toUpperCase() }}</span
               ><AppBadge v-if="row.global" tone="brand" size="xs">{{
                 t('proxies.global')
               }}</AppBadge
