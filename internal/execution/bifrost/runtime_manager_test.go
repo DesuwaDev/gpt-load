@@ -120,17 +120,19 @@ func TestEffectiveProviderConfigTreatsProxyCredentialsAsPlaintext(t *testing.T) 
 	}
 }
 
-func TestEffectiveProviderConfigDoesNotInjectProxyIntoUnsupportedProviders(t *testing.T) {
+func TestEffectiveProviderConfigInjectsProxyOnlyIntoSupportedProviders(t *testing.T) {
 	t.Parallel()
 
 	registry := channel.NewRegistry()
 	for _, test := range []struct {
 		channelID channel.ID
 		params    json.RawMessage
+		supported bool
 	}{
 		{channelID: channel.AzureOpenAI, params: json.RawMessage(`{"endpoint":"https://resource.openai.azure.com"}`)},
 		{channelID: channel.AWSBedrock, params: json.RawMessage(`{"region":"us-east-1"}`)},
-		{channelID: channel.GoogleVertex, params: json.RawMessage(`{"location":"global"}`)},
+		// Vertex 的推理与 Service Account 换 token 都经由 provider 代理配置。
+		{channelID: channel.GoogleVertex, params: json.RawMessage(`{"location":"global"}`), supported: true},
 	} {
 		resolved, err := registry.Resolve(test.channelID, test.params)
 		if err != nil {
@@ -150,8 +152,8 @@ func TestEffectiveProviderConfigDoesNotInjectProxyIntoUnsupportedProviders(t *te
 			if err != nil {
 				t.Fatalf("buildEffectiveProviderConfigForAttempt(%q, %q) error = %v", test.channelID, effective.Config.Mode, err)
 			}
-			if config.providerConfig.ProxyConfig != nil {
-				t.Fatalf("channel %q mode %q injected ProxyConfig = %#v", test.channelID, effective.Config.Mode, config.providerConfig.ProxyConfig)
+			if injected := config.providerConfig.ProxyConfig != nil; injected != test.supported {
+				t.Fatalf("channel %q mode %q injected ProxyConfig = %#v, want injected %t", test.channelID, effective.Config.Mode, config.providerConfig.ProxyConfig, test.supported)
 			}
 		}
 	}

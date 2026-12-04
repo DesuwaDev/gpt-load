@@ -169,12 +169,15 @@ func (kind ProviderKind) Valid() bool {
 // SupportsOutboundProxy reports whether GPT-Load may inject its managed proxy
 // configuration into this provider. Provider SDK-native environment handling
 // remains outside this capability contract.
+//
+// Vertex 的推理请求与 Service Account 换取 token 都使用 provider 的代理配置；
+// 只有 GCE/GKE 元数据凭据保持直连，元数据流量本就不应经过代理。
 func (kind ProviderKind) SupportsOutboundProxy() bool {
 	if !kind.Valid() {
 		return false
 	}
 	switch kind {
-	case ProviderAzureOpenAI, ProviderAWSBedrock, ProviderGoogleVertex:
+	case ProviderAzureOpenAI, ProviderAWSBedrock:
 		return false
 	default:
 		return true

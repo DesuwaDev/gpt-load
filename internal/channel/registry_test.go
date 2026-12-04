@@ -289,7 +289,7 @@ func TestChannelDescriptorMarksOutboundProxySupport(t *testing.T) {
 		{channelID: Codex, want: true},
 		{channelID: AzureOpenAI, want: false},
 		{channelID: AWSBedrock, want: false},
-		{channelID: GoogleVertex, want: false},
+		{channelID: GoogleVertex, want: true},
 	} {
 		descriptor, ok := registry.Get(test.channelID)
 		if !ok {
