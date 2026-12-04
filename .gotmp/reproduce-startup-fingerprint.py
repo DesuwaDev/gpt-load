@@ -1,0 +1,2 @@
+from pathlib import Path
+p=Path('internal/state/loader/subscription_identity_test.go');s=p.read_text(encoding='utf-8');anchor='\t\t{channel.Claude, fmt.Sprintf';idx=s.index(anchor);end=s.index('\n',idx);s=s[:end]+'''\n        {channel.GeminiCLI, `{"type":"gemini_cli","access_token":"access","refresh_token":"refresh","account_id":"account","email":"fixture@example.test","project_id":"project","expired":"2099-01-01T00:00:00Z"}`, "account"},'''+s[end:];p.write_text(s,encoding='utf-8',newline='\n')

@@ -1,0 +1,2 @@
+docker inspect --format '{{.Config.Image}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}} {{index .Config.Labels "org.opencontainers.image.revision"}}' gpt-load
+docker logs --since 30m gpt-load 2>&1 | grep -E 'discover_models|discover_group_models|gemini_cli.authorization_failed|startup.ready|model.discovery' | tail -n 30
