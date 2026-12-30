@@ -285,7 +285,7 @@ func BuildContainer(configure ...func(*dig.Container) error) (*dig.Container, er
 		memory memlimit.Memory,
 	) *gateway.Handler {
 		handler.ConfigureCodexLive(adapter, cfg.CodexLive)
-		handler.ConfigureRequestBodyLimit(memory)
+		handler.ConfigureRequestBodyLimit(memory, cfg.Server.RequestBodyLimitBytes)
 		return handler
 	}); err != nil {
 		return nil, err

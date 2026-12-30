@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -51,8 +52,21 @@ type websocketRequest struct {
 	lane     string
 }
 
-func inspectWebsocketRequest(body []byte) (websocketRequest, error) {
+func inspectWebsocketRequest(body []byte, prefixBytes int) (websocketRequest, error) {
+	metadata, err := dialect.NewOpenAIResponses().InspectRequest(&dialect.ParsedRequest{
+		Method: http.MethodPost, Path: "/v1/responses", Body: body, AffinityPromptPrefixBytes: prefixBytes,
+	})
+	if err != nil {
+		return websocketRequest{}, ErrUpstreamProtocol
+	}
+	return inspectWebsocketControls(body, metadata)
+}
+
+func inspectWebsocketControls(body []byte, metadata dialect.RequestMetadata) (websocketRequest, error) {
 	value := websocketRequest{}
+	if metadata.Model == nil || *metadata.Model == "" || len(*metadata.Model) > maxDataPlaneModelBytes {
+		return value, ErrUpstreamProtocol
+	}
 	if json.Unmarshal(body, &value.fields) != nil || value.fields == nil {
 		return value, ErrUpstreamProtocol
 	}
@@ -91,10 +105,6 @@ func inspectWebsocketRequest(body []byte) (websocketRequest, error) {
 			return value, ErrUpstreamProtocol
 		}
 		value.required.Continuation = true
-	}
-	metadata, err := dialect.NewOpenAIResponses().InspectRequest(&dialect.ParsedRequest{Method: http.MethodPost, Path: "/v1/responses", Body: body})
-	if err != nil || metadata.Model == nil || *metadata.Model == "" || len(*metadata.Model) > maxDataPlaneModelBytes {
-		return value, ErrUpstreamProtocol
 	}
 	metadata.Stream = true
 	metadata.RouteRequirement = execution.RouteRequirementNative
@@ -141,7 +151,14 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 		})
 	}
 	defer finish()
-	reject := func(value reason) { recorder.completeReason(value); s.emitReason(turn.lane, value) }
+	reject := func(value reason) {
+		recorder.completeReason(value)
+		if value.Code == reasonAccessKeyCostLimitExceeded.Code && admission.blocked != nil {
+			s.emitAccessQuotaReason(turn.lane, *admission.blocked)
+			return
+		}
+		s.emitReason(turn.lane, value)
+	}
 	if s.ctx.Err() != nil {
 		recorder.completeCanceled(s.ctx, 0, -1)
 		return
@@ -181,16 +198,16 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 			return
 		}
 		if !decision.Allowed {
-			recorder.completeReason(reasonAccessKeyCostLimitExceeded)
-			s.emitAccessQuotaReason(turn.lane, decision)
-			return
+			// 与 HTTP 一致：选定候选后只放行明确免费的尝试。
+			admission.blocked = &decision
 		}
 	}
 	if !h.limiter.Allow(key.ID, key.RPMLimit).Allowed {
 		reject(reasonAccessKeyRateLimited)
 		return
 	}
-	original, err := inspectWebsocketRequest(turn.body)
+	prefixBytes := snapshot.Settings.AffinityPromptPrefixBytes
+	original, err := inspectWebsocketRequest(turn.body, prefixBytes)
 	if err != nil {
 		reject(reasonInvalidProtocolRequest)
 		return
@@ -266,9 +283,10 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 		if requiredRef != nil {
 			autoQuery.AllowedCredentialRefs = map[uint]state.CredentialRef{requiredRef.ID: *requiredRef}
 		}
-		parsed := &dialect.ParsedRequest{Method: http.MethodPost, Path: "/v1/responses", Body: turn.body}
+		parsed := &dialect.ParsedRequest{Method: http.MethodPost, Path: "/v1/responses", Body: turn.body, AffinityPromptPrefixBytes: prefixBytes}
+		var metadata dialect.RequestMetadata
 		var failure *reason
-		parsed, _, recorder.autoDecision, failure = h.prepareAutoModel(requestCtx, snapshot, key, dialect.NewOpenAIResponses(), parsed, original.metadata, boundAuto, func() *reason {
+		parsed, metadata, recorder.autoDecision, failure = h.prepareAutoModel(requestCtx, snapshot, key, dialect.NewOpenAIResponses(), parsed, original.metadata, boundAuto, func() *reason {
 			return h.admitAutoQuota(snapshot, &admission)
 		}, autoQuery)
 		if failure != nil {
@@ -280,7 +298,7 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 			return
 		}
 		turn.body = parsed.Body
-		effective, inspectErr := inspectWebsocketRequest(turn.body)
+		effective, inspectErr := inspectWebsocketControls(turn.body, metadata)
 		if inspectErr != nil || validateWebsocketControlMutation(original, effective) != nil {
 			reject(reasonParameterOverrideUnavailable)
 			return
@@ -289,6 +307,9 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 	}
 	query := scheduler.Query{ClientProtocol: protocol.OpenAIResponses, Operation: execution.OperationResponsesCreate, RouteRequirement: execution.RouteRequirementNative, ResponsesStorePreference: original.metadata.ResponsesStorePreference, ExternalModel: original.metadata.Model, AccessKey: key, AllowedCredentialIDs: make(map[uint]struct{}), AllowedCredentialRefs: make(map[uint]state.CredentialRef)}
 	query.ResponsesWebsocket = &original.required
+	if admission.blocked != nil {
+		query.TargetFilter = h.freeTargetFilter(snapshot, key, original.metadata)
+	}
 	groups := scheduler.CandidateGroupIDsForQuery(snapshot, query)
 	for _, ref := range h.registry.CaptureActiveCredentialRefs(groups) {
 		group := snapshot.Groups[ref.GroupID]
@@ -300,7 +321,9 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 	}
 	if len(query.AllowedCredentialIDs) == 0 {
 		value := reasonNoCandidate
-		if binding == nil {
+		if admission.blocked != nil {
+			value = reasonAccessKeyCostLimitExceeded
+		} else if binding == nil {
 			// 只有存在匹配模型和访问范围的候选，却缺少所需 WS 能力时才报能力错误。
 			capabilityQuery := query
 			capabilityQuery.ResponsesWebsocket = nil
@@ -429,9 +452,13 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 				}
 				if iterator.LimitedByCredentialQuota() {
 					reject(reasonCredentialRateLimited)
-				} else {
-					reject(reasonNoCandidate)
+					return
 				}
+				if admission.blocked != nil {
+					reject(reasonAccessKeyCostLimitExceeded)
+					return
+				}
+				reject(reasonNoCandidate)
 				return
 			}
 			ref = query.AllowedCredentialRefs[selection.CredentialID]
@@ -558,6 +585,8 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 			s.cancel()
 			return
 		}
+		// 免费判定和计费共用同一份价格，避免中途改价后放行的请求按新价格记账。
+		attemptPricing := h.freezeAttemptPricing(selection, effective.metadata, true, key.PriceMultiplier)
 		if !admission.admitted && h.accessQuota != nil {
 			var decision accessquota.Decision
 			var current bool
@@ -566,12 +595,15 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 				reject(reasonConfigurationChanged)
 				return
 			}
-			if !decision.Allowed {
-				recorder.completeReason(reasonAccessKeyCostLimitExceeded)
-				s.emitAccessQuotaReason(turn.lane, decision)
-				return
+			if decision.Allowed {
+				admission.admitted = true
+			} else {
+				admission.blocked = &decision
+				if !attemptPricing.free(effective.metadata.AdvisorModels) {
+					reject(reasonAccessKeyCostLimitExceeded)
+					return
+				}
 			}
-			admission.admitted = true
 		}
 		if failure := h.checkRequestAudit(requestCtx, snapshot, key, payload, recorder, func() *reason { return h.admitAutoQuota(snapshot, &admission) }); failure != nil {
 			reject(*failure)
@@ -585,7 +617,7 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 		recorder.setUsageApplicable(effective.metadata.ObserveUsage)
 		recorder.setPricingMode(effective.metadata.PricingMode)
 		recorder.setUsageDiagnostics(effective.metadata.UsageDiagnostics)
-		recorder.freezeNextAttemptPricing(h.freezeAttemptPricing(selection, effective.metadata, true, key.PriceMultiplier))
+		recorder.freezeNextAttemptPricing(attemptPricing)
 		if sequence == 1 {
 			kind := affinity.kind
 			if requiredRef != nil {
@@ -806,13 +838,19 @@ func sameWebsocketIdentity(a, b state.CredentialRef) bool {
 }
 
 func prepareWebsocketPayload(body []byte, original websocketRequest, selection scheduler.Selection) ([]byte, websocketRequest, error) {
-	effectiveBody, _, err := selection.Group.ParameterOverrides.ApplyWithLimit(protocol.OpenAIResponses, execution.OperationResponsesCreate, *original.metadata.Model, body, maxWebsocketPayloadBytes)
+	effectiveBody, applied, err := selection.Group.ParameterOverrides.ApplyWithLimit(protocol.OpenAIResponses, execution.OperationResponsesCreate, *original.metadata.Model, body, maxWebsocketPayloadBytes)
 	if err != nil {
 		return nil, original, err
 	}
-	effective, err := inspectWebsocketRequest(effectiveBody)
-	if err != nil || validateWebsocketControlMutation(original, effective) != nil {
-		return nil, original, ErrUpstreamProtocol
+	effective := original
+	if applied {
+		effective, err = inspectWebsocketRequest(effectiveBody, 0)
+		if err != nil || validateWebsocketControlMutation(original, effective) != nil {
+			return nil, original, ErrUpstreamProtocol
+		}
+	} else {
+		// 重试仍要使用原始字段，只复制待改写的映射。
+		effective.fields = maps.Clone(original.fields)
 	}
 	model, _ := json.Marshal(optionalModelValue(selection.UpstreamModelID))
 	effective.fields["model"] = model

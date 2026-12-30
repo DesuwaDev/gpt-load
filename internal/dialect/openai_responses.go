@@ -43,7 +43,12 @@ func (d *OpenAIResponses) InspectRequest(req *ParsedRequest) (RequestMetadata, e
 
 	metadata := RequestMetadata{}
 	if len(req.Body) > 0 {
-		parsed, err := inspectJSONRequestFields(req.Body, false, req.Method == http.MethodPost && req.Path == openAIResponsesPath)
+		// compact 与 input_tokens 也能引用历史响应，必须和 create 走同一套归属校验。
+		operation := responsesOperation(req)
+		parsePreviousResponseID := operation == execution.OperationResponsesCreate ||
+			operation == execution.OperationResponsesCompact ||
+			operation == execution.OperationResponsesInputTokens
+		parsed, err := inspectJSONRequestFields(req.Body, false, parsePreviousResponseID)
 		if err != nil {
 			return RequestMetadata{}, fmt.Errorf("decode %s request: %w", d.Protocol(), err)
 		}
@@ -69,7 +74,7 @@ func (d *OpenAIResponses) InspectRequest(req *ParsedRequest) (RequestMetadata, e
 		(req.Path == openAIResponsesPath || req.Path == openAIResponsesCompactPath)
 	if len(req.Body) > 0 {
 		if metadata.PreviousResponseID == "" {
-			metadata.AffinityPrefix = inspectPromptAffinityPrefix(d.Protocol(), req.Body)
+			metadata.AffinityPrefix = inspectPromptAffinityPrefix(d.Protocol(), req)
 		}
 		pricingMode, diagnostics, err := openAIRequestPricing(req.Body)
 		if err != nil {

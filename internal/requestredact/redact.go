@@ -22,7 +22,6 @@ const SettingKey = "request_redaction"
 const MaxRules = 64
 const ModeReplace = "replace"
 const ModeEncrypt = "encrypt"
-const maxTextBytes = 128 << 20
 const maxDocumentPatches = 65536
 
 var ErrContent = errors.New("request content cannot be redacted")
@@ -40,8 +39,26 @@ type Issue struct {
 }
 
 type Compiled struct {
-	rules    []Rule
-	patterns []*regexp.Regexp
+	rules     []Rule
+	patterns  []*regexp.Regexp
+	bodyLimit int
+}
+
+// WithBodyLimit 为本次请求复用已编译的规则，不修改共享快照。
+func (c *Compiled) WithBodyLimit(limit int) *Compiled {
+	var scoped Compiled
+	if c != nil {
+		scoped = *c
+	}
+	scoped.bodyLimit = limit
+	return &scoped
+}
+
+func (c *Compiled) maxTextBytes() int {
+	if c.bodyLimit > 0 {
+		return c.bodyLimit
+	}
+	return 128 << 20
 }
 
 // TokenCipher is the request-side behavior needed from the authenticated
@@ -318,7 +335,8 @@ func (c *Compiled) rewriteText(value string, cipher TokenCipher, protected []tok
 		}
 		finalBytes += int64(replacementBytes) - int64(span.end-span.start)
 	}
-	if finalBytes > maxTextBytes || finalBytes < 0 {
+	maxTextBytes := c.maxTextBytes()
+	if finalBytes > int64(maxTextBytes) || finalBytes < 0 {
 		return "", ErrContent
 	}
 	var out strings.Builder
@@ -466,37 +484,33 @@ func (c *Compiled) apply(body []byte, data, decisions bool, depth int, patchCoun
 	var toolResult func(gjson.Result, int) error
 	// 签名内容由上游生成，必须逐字节还给上游：签名块与记录完全一致时按位置换回上游原文和原签名；
 	// 普通签名说明网关没有往里还原过内容，原样发回；有任何改动、新增或签名之后才到的内容时，
-	// 按普通上游内容加密，保证明文不外泄，并换回原签名。
-	signed := func(v, signature gjson.Result, signaturePath []any, content bool, depth int, questions bool) error {
+	// 换回原签名并返回 false，由调用方按普通上游内容加密，保证明文不外泄。
+	signed := func(v, signature gjson.Result, signaturePath []any) (bool, error) {
 		record, wrapped := unwrapSignature(signature.Str)
 		if !wrapped {
-			return nil
+			return true, nil
 		}
-		var restored []signedRestore
-		exact := false
-		if record != nil {
-			restored, exact = restoreSignedBlock(v, signaturePath, record)
-			encoded, err := json.Marshal(record.Signature)
+		if record == nil {
+			return false, nil
+		}
+		encoded, err := json.Marshal(record.Signature)
+		if err != nil {
+			return false, err
+		}
+		if err := addPatch(patch{signature.Index, signature.Index + len(signature.Raw), encoded}); err != nil {
+			return false, err
+		}
+		restored, exact := restoreSignedBlock(v, signaturePath, record)
+		for _, item := range restored {
+			encoded, err := json.Marshal(item.text)
 			if err != nil {
-				return err
+				return false, err
 			}
-			if err := addPatch(patch{signature.Index, signature.Index + len(signature.Raw), encoded}); err != nil {
-				return err
+			if err := addPatch(patch{item.value.Index, item.value.Index + len(item.value.Raw), encoded}); err != nil {
+				return false, err
 			}
 		}
-		if exact {
-			for _, item := range restored {
-				encoded, err := json.Marshal(item.text)
-				if err != nil {
-					return err
-				}
-				if err := addPatch(patch{item.value.Index, item.value.Index + len(item.value.Raw), encoded}); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		return walk(v, content, false, depth, questions)
+		return exact, nil
 	}
 	// signedArray 遍历上游生成内容的对象（消息、推理项）直属的协议数组：只有这些元素可能是签名块，
 	// 与响应侧写入还原记录的位置一致；更深处同名的数组和对象都按普通上游内容处理。
@@ -506,9 +520,11 @@ func (c *Compiled) apply(body []byte, data, decisions bool, depth int, patchCoun
 		}
 		var failure error
 		array.ForEach(func(_, element gjson.Result) bool {
+			done := false
 			if signature, path, found := signaturePosition(element, field); element.IsObject() && found {
-				failure = signed(element, signature, path, true, depth+1, questions)
-			} else {
+				done, failure = signed(element, signature, path)
+			}
+			if !done && failure == nil {
 				failure = walk(element, true, false, depth+1, questions)
 			}
 			return failure == nil
@@ -585,6 +601,11 @@ func (c *Compiled) apply(body []byte, data, decisions bool, depth int, patchCoun
 		if !data && !inModel && v.IsObject() && modelAuthored(v) {
 			inModel, signedRoot = true, true
 			defer func() { inModel = false }()
+			if signature, path, found := ReasoningItemSignature(v); found {
+				if done, err := signed(v, signature, path); done || err != nil {
+					return err
+				}
+			}
 		}
 		var failure error
 		v.ForEach(func(k, child gjson.Result) bool {
@@ -693,6 +714,7 @@ func (c *Compiled) apply(body []byte, data, decisions bool, depth int, patchCoun
 	}
 	// 签名内容的补丁不一定按正文顺序产生；排序后重叠仍会被拒绝。
 	sort.SliceStable(patches, func(i, j int) bool { return patches[i].start < patches[j].start })
+	maxTextBytes := c.maxTextBytes()
 	var out bytes.Buffer
 	pos := 0
 	for _, p := range patches {
